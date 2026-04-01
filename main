@@ -1,0 +1,54 @@
+---
+- name: Managed Certificate Lifecycle
+  hosts: localhost
+  vars:
+    vault_cert_path: "secret/data/webserver/cert"
+    expiry_threshold_days: 14
+    cert_common_name: "www.example.com"
+    git_repo_url: "https://github.com/shwu1982/cert-renewal.git"
+
+  tasks:
+    - name: 1. Fetch current certificate from HashiCorp Vault
+      community.hashi_vault.vault_kv2_get:
+        path: "{{ vault_cert_path }}"
+      register: vault_cert_data
+
+    - name: 2. Parse certificate end date
+      community.crypto.x509_certificate_info:
+        content: "{{ vault_cert_data.secret.certificate }}"
+      register: cert_info
+
+    - name: 3. Check if renewal is needed
+      set_fact:
+        needs_renewal: "{{ (cert_info.not_after | to_datetime('%Y%m%d%H%M%SZ') - ansible_date_time.iso8601 | to_datetime('%Y-%m-%dT%H:%M:%SZ')).days < expiry_threshold_days }}"
+
+    - block:
+        - name: 4. Request new certificate from CA
+          community.crypto.x509_certificate:
+            path: "/tmp/{{ cert_common_name }}.crt"
+            csr_path: "/tmp/{{ cert_common_name }}.csr"
+            provider: selfsigned # Change to your specific CA provider (acme, adcs, etc.)
+          register: new_cert
+
+        - name: 5. Store new certificate back in Vault
+          community.hashi_vault.vault_kv2_write:
+            path: "{{ vault_cert_path }}"
+            data:
+              certificate: "{{ lookup('file', '/tmp/' + cert_common_name + '.crt') }}"
+              private_key: "{{ lookup('file', '/tmp/' + cert_common_name + '.key') }}"
+
+        - name: 6. Distribute to Web Server Group
+          delegate_to: "{{ item }}"
+          loop: "{{ groups['webservers'] }}"
+          copy:
+            content: "{{ lookup('file', '/tmp/' + cert_common_name + '.crt') }}"
+            dest: "/etc/ssl/certs/webserver.crt"
+          notify: Restart Webserver
+
+      when: needs_renewal
+
+  handlers:
+    - name: Restart Webserver
+      service:
+        name: nginx
+        state: restarted
